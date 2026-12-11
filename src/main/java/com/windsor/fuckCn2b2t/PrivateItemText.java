@@ -35,7 +35,7 @@ final class PrivateItemText implements AutoCloseable {
     }
 
     void hideName(ItemMeta meta, UUID owner) {
-        Component content = meta.customName();
+        Component content = ServerCompatibility.customName(meta);
         if (content == null) return;
         var name = new Name(content);
         if (!name.equals(name(owner, meta))) {
@@ -43,7 +43,7 @@ final class PrivateItemText implements AutoCloseable {
             put(owner, id, name, GsonComponentSerializer.gson().serialize(content).length());
             meta.getPersistentDataContainer().set(NAME_ID, PersistentDataType.STRING, id);
         }
-        meta.customName(null);
+        ServerCompatibility.customName(meta, null);
     }
 
     void hideBook(BookMeta meta, UUID owner, boolean signed) {

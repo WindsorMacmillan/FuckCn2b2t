@@ -5,6 +5,7 @@ import io.papermc.paper.event.player.PlayerItemFrameChangeEvent;
 import io.papermc.paper.event.player.PlayerNameEntityEvent;
 import org.bukkit.*;
 import org.bukkit.block.*;
+import org.bukkit.block.data.BlockData;
 import org.bukkit.block.data.type.Shelf;
 import org.bukkit.block.data.type.ChiseledBookshelf;
 import org.bukkit.block.data.SideChaining.ChainPart;
@@ -147,12 +148,6 @@ final class WorldTransferListener implements Listener {
         catch (IllegalArgumentException exception) { event.setCancelled(true); }
     }
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
-    public void lectern(PlayerInsertLecternBookEvent event) {
-        try { event.setBook(clean(event.getBook(), event.getPlayer(), "放入讲台")); }
-        catch (IllegalArgumentException exception) { event.setCancelled(true); }
-    }
-
-    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void takeLectern(PlayerTakeLecternBookEvent event) {
         if (!Bukkit.isOwnedByCurrentRegion(event.getLectern().getLocation())) { event.setCancelled(true); return; }
         try { cleanSlot(event.getLectern().getInventory(), 0, event.getPlayer(), "讲台取书清理"); }
@@ -204,7 +199,7 @@ final class WorldTransferListener implements Listener {
         for (EquipmentSlot hand : List.of(EquipmentSlot.HAND, EquipmentSlot.OFF_HAND)) {
             ItemStack item = player.getInventory().getItem(hand);
             if (item.getType() != Material.NAME_TAG || !item.getPersistentDataContainer().has(NAME, PersistentDataType.BYTE)) continue;
-            if (!Objects.equals(item.getItemMeta().customName(), event.getName())) continue;
+            if (!Objects.equals(ServerCompatibility.customName(item.getItemMeta()), event.getName())) continue;
             Result result = policy.outgoing(item);
             if (!result.changed()) return;
             event.setCancelled(true); // 不将文字传给实体，也不清除实体原有合法名称
@@ -225,15 +220,23 @@ final class WorldTransferListener implements Listener {
         if (state instanceof Nameable named && event.getItemInHand().getPersistentDataContainer().has(NAME, PersistentDataType.BYTE)) {
             named.customName(null);
         }
-        if (state instanceof Container container) {
-            Inventory snapshot = container.getSnapshotInventory();
-            for (int i = 0; i < snapshot.getSize(); i++) snapshot.setItem(i, clean(snapshot.getItem(i), event.getPlayer(), "放置容器"));
-        } else if (state instanceof io.papermc.paper.block.TileStateInventoryHolder holder) {
-            Inventory snapshot = holder.getSnapshotInventory();
+        Inventory snapshot = snapshotInventory(state);
+        if (snapshot != null) {
             for (int i = 0; i < snapshot.getSize(); i++) snapshot.setItem(i, clean(snapshot.getItem(i), event.getPlayer(), "放置储物方块"));
         }
         state.update(true, false);
         audit.record(event.getPlayer(), "放置物品", result.summary());
+    }
+
+    private static Inventory snapshotInventory(BlockState state) {
+        if (state instanceof Container container) return container.getSnapshotInventory();
+        if (ServerCompatibility.TILE_STATE_INVENTORY) return ModernTileInventory.snapshot(state);
+        return switch (state) {
+            case Lectern lectern -> lectern.getSnapshotInventory();
+            case DecoratedPot pot -> pot.getSnapshotInventory();
+            case org.bukkit.block.ChiseledBookshelf shelf -> shelf.getSnapshotInventory();
+            default -> null;
+        };
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -266,8 +269,9 @@ final class WorldTransferListener implements Listener {
             // 原版允许双手空着时潜行交互；仅在持物潜行时跳过方块的放入/交换逻辑。
             var inventory = event.getPlayer().getInventory();
             if (event.getPlayer().isSneaking() && (!empty(inventory.getItemInMainHand()) || !empty(inventory.getItemInOffHand()))) return;
-            if (block.getBlockData() instanceof Shelf shelf) shelf(event, shelf);
-            else if (block.getBlockData() instanceof ChiseledBookshelf shelf) bookshelf(event, shelf);
+            BlockData data = block.getBlockData();
+            if (ServerCompatibility.SHELF && ShelfInteraction.handle(this, event, data)) return;
+            if (data instanceof ChiseledBookshelf shelf) bookshelf(event, shelf);
             else if (block.getType() == Material.DECORATED_POT) pot(event);
         } catch (IllegalArgumentException exception) {
             event.setUseInteractedBlock(Event.Result.DENY);
@@ -276,14 +280,15 @@ final class WorldTransferListener implements Listener {
         }
     }
 
-    private void shelf(PlayerInteractEvent event, Shelf data) {
+    private void shelf(PlayerInteractEvent event, BlockData blockData) {
+        Shelf data = (Shelf) blockData;
         if (event.getHand() != EquipmentSlot.HAND || event.getBlockFace() != data.getFacing()) return;
         Block block = event.getClickedBlock();
         List<Block> chain = new ArrayList<>(); chain.add(block);
         if (data.isPowered()) {
             BlockFace left = clockwise(data.getFacing());
-            extend(chain, block, left, data.getFacing(), ChainPart.LEFT, true);
-            extend(chain, block, left.getOppositeFace(), data.getFacing(), ChainPart.RIGHT, false);
+            ShelfInteraction.extend(chain, block, left, data.getFacing(), ChainPart.LEFT, true);
+            ShelfInteraction.extend(chain, block, left.getOppositeFace(), data.getFacing(), ChainPart.RIGHT, false);
         }
         if (chain.size() > 3) throw new IllegalArgumentException("展示架连接状态异常");
         List<Exchange> exchanges = new ArrayList<>();
@@ -314,16 +319,6 @@ final class WorldTransferListener implements Listener {
         player.updateInventory();
     }
 
-    private static void extend(List<Block> chain, Block origin, BlockFace direction, BlockFace facing, ChainPart end, boolean prepend) {
-        for (int step = 1; step < 3; step++) {
-            Block next = origin.getRelative(direction, step);
-            if (!Bukkit.isOwnedByCurrentRegion(next.getLocation())) throw new IllegalArgumentException("展示架跨越非当前区域");
-            if (!(next.getBlockData() instanceof Shelf data) || !data.isPowered() || data.getFacing() != facing) break;
-            ChainPart part = data.getSideChain();
-            if (part == ChainPart.CENTER || part == end) { if (prepend) chain.addFirst(next); else chain.addLast(next); }
-            if (part != ChainPart.CENTER) break;
-        }
-    }
     private static BlockFace clockwise(BlockFace face) {
         return switch (face) { case NORTH -> BlockFace.EAST; case EAST -> BlockFace.SOUTH; case SOUTH -> BlockFace.WEST; default -> BlockFace.NORTH; };
     }
@@ -370,7 +365,7 @@ final class WorldTransferListener implements Listener {
         deny(event);
         ItemStack placed = result.item().clone(); placed.setAmount(empty(target) ? 1 : target.getAmount() + 1);
         state.getInventory().setItem(0, placed);
-        state.startWobble(DecoratedPot.WobbleStyle.POSITIVE);
+        if (ServerCompatibility.POT_WOBBLE) PotWobble.play(state);
         consume(event.getPlayer(), event.getHand(), item, 1);
         audit.record(event.getPlayer(), "饰纹陶罐放入", result.summary());
     }
@@ -381,4 +376,45 @@ final class WorldTransferListener implements Listener {
         player.getInventory().setItem(hand, remaining);
     }
     private record Exchange(Inventory inventory, int slot, int own) {}
+
+    private static final class ModernTileInventory {
+        static Inventory snapshot(BlockState state) {
+            return state instanceof io.papermc.paper.block.TileStateInventoryHolder holder ? holder.getSnapshotInventory() : null;
+        }
+    }
+
+    private static final class PotWobble {
+        static void play(DecoratedPot pot) { pot.startWobble(DecoratedPot.WobbleStyle.POSITIVE); }
+    }
+
+    static final class LecternInsertion implements Listener {
+        private final WorldTransferListener world;
+
+        LecternInsertion(WorldTransferListener world) { this.world = world; }
+
+        @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+        public void lectern(PlayerInsertLecternBookEvent event) {
+            try { event.setBook(world.clean(event.getBook(), event.getPlayer(), "放入讲台")); }
+            catch (IllegalArgumentException exception) { event.setCancelled(true); }
+        }
+    }
+
+    private static final class ShelfInteraction {
+        static boolean handle(WorldTransferListener world, PlayerInteractEvent event, BlockData data) {
+            if (!(data instanceof Shelf)) return false;
+            world.shelf(event, data);
+            return true;
+        }
+
+        static void extend(List<Block> chain, Block origin, BlockFace direction, BlockFace facing, ChainPart end, boolean prepend) {
+            for (int step = 1; step < 3; step++) {
+                Block next = origin.getRelative(direction, step);
+                if (!Bukkit.isOwnedByCurrentRegion(next.getLocation())) throw new IllegalArgumentException("展示架跨越非当前区域");
+                if (!(next.getBlockData() instanceof Shelf data) || !data.isPowered() || data.getFacing() != facing) break;
+                ChainPart part = data.getSideChain();
+                if (part == ChainPart.CENTER || part == end) { if (prepend) chain.addFirst(next); else chain.addLast(next); }
+                if (part != ChainPart.CENTER) break;
+            }
+        }
+    }
 }

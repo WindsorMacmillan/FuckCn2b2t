@@ -28,7 +28,7 @@ final class ControlledItemPolicy {
     enum Additional { PROJECTILES, USE_REMAINDER, SULFUR_CONTENT }
     private static final Additional[] ADDITIONAL = Additional.values();
 
-    ControlledItemPolicy(PluginConfig config) { this(config, new PaperNestedItems()); }
+    ControlledItemPolicy(PluginConfig config) { this(config, nestedItemsForServer()); }
     ControlledItemPolicy(PluginConfig config, NestedItems nestedItems) { this.config = config; this.nestedItems = nestedItems; }
 
     static boolean empty(ItemStack item) { return item == null || item.isEmpty(); }
@@ -68,7 +68,7 @@ final class ControlledItemPolicy {
     }
 
     static void blankBook(BookMeta meta) {
-        meta.pages(List.of());
+        ServerCompatibility.bookPages(meta, List.of());
         meta.title(null);
         meta.author(null);
     }
@@ -114,9 +114,9 @@ final class ControlledItemPolicy {
         if (name || book) {
             ItemMeta meta = item.getItemMeta();
             boolean changed = false;
-            if (name && meta.hasCustomName()) {
+            if (name && ServerCompatibility.hasCustomName(meta)) {
                 summary.append("已移除受控名称 ");
-                meta.customName(null);
+                ServerCompatibility.customName(meta, null);
                 changed = true;
             }
             if (book && meta instanceof BookMeta bm && hasBookContent(bm)) {
@@ -177,10 +177,11 @@ final class ControlledItemPolicy {
         ItemStack restored = remaining.clone();
         ItemMeta from = original.getItemMeta(), to = restored.getItemMeta();
         var data = from.getPersistentDataContainer();
-        if (data.has(NAME, PersistentDataType.BYTE) && !data.has(PrivateItemText.NAME_ID, PersistentDataType.STRING)) to.customName(from.customName());
+        if (data.has(NAME, PersistentDataType.BYTE) && !data.has(PrivateItemText.NAME_ID, PersistentDataType.STRING))
+            ServerCompatibility.customName(to, ServerCompatibility.customName(from));
         if (from instanceof BookMeta source && to instanceof BookMeta target
                 && data.has(BOOK, PersistentDataType.BYTE) && !data.has(PrivateItemText.BOOK_ID, PersistentDataType.STRING)) {
-            target.pages(source.pages());
+            ServerCompatibility.bookPages(target, source.pages());
             target.title(source.title());
             target.author(source.author());
         }
@@ -200,11 +201,21 @@ final class ControlledItemPolicy {
         default List<ItemStack> additional(ItemStack item, Additional kind) { return null; }
         default void additional(ItemStack item, Additional kind, List<ItemStack> contents) { throw new UnsupportedOperationException(); }
     }
+    private static NestedItems nestedItemsForServer() {
+        if (ServerCompatibility.hasClass("io.papermc.paper.datacomponent.DataComponentTypes")) return new PaperNestedItems();
+        try { return new LegacyNestedItems(); }
+        catch (ReflectiveOperationException | LinkageError exception) {
+            throw new IllegalStateException("旧版服务端的嵌套物品桥初始化失败，无法安全检查物品", exception);
+        }
+    }
+
     private static final class PaperNestedItems implements NestedItems {
+        private final boolean sulfur = ServerCompatibility.hasField(DataComponentTypes.class, "SULFUR_CUBE_CONTENT");
+
         public boolean mayContainItems(ItemStack item) {
             return item.hasData(DataComponentTypes.CONTAINER) || item.hasData(DataComponentTypes.BUNDLE_CONTENTS)
                     || item.hasData(DataComponentTypes.CHARGED_PROJECTILES) || item.hasData(DataComponentTypes.USE_REMAINDER)
-                    || item.hasData(DataComponentTypes.SULFUR_CUBE_CONTENT);
+                    || sulfur && item.hasData(DataComponentTypes.SULFUR_CUBE_CONTENT);
         }
         public List<ItemStack> container(ItemStack item) { var data = item.getData(DataComponentTypes.CONTAINER); return data == null ? null : data.contents(); }
         public List<ItemStack> bundle(ItemStack item) { var data = item.getData(DataComponentTypes.BUNDLE_CONTENTS); return data == null ? null : data.contents(); }
@@ -214,7 +225,11 @@ final class ControlledItemPolicy {
             return switch (kind) {
                 case PROJECTILES -> { var data = item.getData(DataComponentTypes.CHARGED_PROJECTILES); yield data == null ? null : data.projectiles(); }
                 case USE_REMAINDER -> { var data = item.getData(DataComponentTypes.USE_REMAINDER); yield data == null ? null : List.of(data.transformInto()); }
-                case SULFUR_CONTENT -> { var data = item.getData(DataComponentTypes.SULFUR_CUBE_CONTENT); yield data == null ? null : List.of(data.absorbedItem()); }
+                case SULFUR_CONTENT -> {
+                    if (!sulfur) yield null;
+                    var data = item.getData(DataComponentTypes.SULFUR_CUBE_CONTENT);
+                    yield data == null ? null : List.of(data.absorbedItem());
+                }
             };
         }
         public void additional(ItemStack item, Additional kind, List<ItemStack> contents) {

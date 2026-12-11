@@ -62,7 +62,7 @@ public class InteractionListener implements Listener {
         boolean privateName = result.getPersistentDataContainer().has(PrivateItemText.NAME_ID, PersistentDataType.STRING);
         if (!muted && !privateName) return;
         var meta = result.getItemMeta();
-        if (!meta.hasCustomName()) return;
+        if (!ServerCompatibility.hasCustomName(meta)) return;
         result = result.clone();
         if (muted || owner.toString().equals(meta.getPersistentDataContainer().get(NAME_OWNER, PersistentDataType.STRING))) {
             policy.markName(meta, owner);

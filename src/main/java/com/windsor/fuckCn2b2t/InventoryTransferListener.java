@@ -1,6 +1,7 @@
 package com.windsor.fuckCn2b2t;
 
 import org.bukkit.Bukkit;
+import org.bukkit.Material;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -15,6 +16,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import static com.windsor.fuckCn2b2t.ControlledItemPolicy.*;
 
 final class InventoryTransferListener implements Listener {
+    private static final boolean BUNDLE_ACTIONS = ServerCompatibility.hasField(InventoryAction.class, "PICKUP_FROM_BUNDLE");
     private final ControlledItemPolicy policy;
     private final InterceptionAudit audit;
     private final EntityTaskScope tasks;
@@ -39,12 +41,14 @@ final class InventoryTransferListener implements Listener {
         if (pending.contains(player.getUniqueId())) { event.setCancelled(true); return; }
         InventoryView view = event.getView();
         boolean outside = external(view, event.getRawSlot());
+        var action = normalizeAction(event.getAction());
+        var bundle = bundleAction(action, event);
         try {
             // 打开容器后也可能有新物品进入，不能只依赖打开时扫描或玩家槽位变化。
             // 原版在事件返回后才重新读取槽位执行 clicked；清理源槽位后可正常完成取回。
-            if (event.getAction() == InventoryAction.COLLECT_TO_CURSOR && external(view, 0)) {
+            if (action == InventoryAction.COLLECT_TO_CURSOR && external(view, 0)) {
                 for (int raw = 0; raw < view.getTopInventory().getSize(); raw++) cleanIncoming(player, view, raw);
-            } else if (outside && takesFromSlot(event.getAction())) {
+            } else if (outside && (bundle.slotSource() || takesFromSlot(action))) {
                 cleanIncoming(player, view, event.getRawSlot());
             }
         } catch (IllegalArgumentException exception) {
@@ -55,12 +59,9 @@ final class InventoryTransferListener implements Listener {
         // -2 表示当前鼠标光标；-3 表示没有向外转出的源。
         int source = -3;
         boolean playerSlot = false;
-        switch (event.getAction()) {
+        if (bundle != BundleAction.NONE) source = bundle.slotSource() ? event.getRawSlot() : -2;
+        else switch (action) {
             case PLACE_ALL, PLACE_SOME, PLACE_ONE, SWAP_WITH_CURSOR -> { if (outside) source = -2; }
-            case PLACE_FROM_BUNDLE -> source = -2;
-            case PICKUP_FROM_BUNDLE -> source = event.getRawSlot();
-            case PLACE_ALL_INTO_BUNDLE, PLACE_SOME_INTO_BUNDLE -> source = -2;
-            case PICKUP_ALL_INTO_BUNDLE, PICKUP_SOME_INTO_BUNDLE -> source = event.getRawSlot();
             case MOVE_TO_OTHER_INVENTORY -> {
                 if (!outside && external(view, 0)) source = event.getRawSlot();
             }
@@ -76,7 +77,7 @@ final class InventoryTransferListener implements Listener {
         ItemStack sourceItem = source == -2 ? view.getCursor() : playerSlot
                 ? player.getInventory().getItem(source) : view.getItem(source);
         Result result;
-        try { result = (event.getAction() == InventoryAction.PLACE_FROM_BUNDLE || event.getAction() == InventoryAction.PICKUP_FROM_BUNDLE)
+        try { result = bundle.extraction()
                 ? policy.received(sourceItem, player.getUniqueId()) : policy.outgoing(sourceItem); }
         catch (IllegalArgumentException exception) { event.setCancelled(true); audit.record(player, "转移拒绝", exception.getMessage()); return; }
         if (!result.changed()) return;
@@ -86,7 +87,6 @@ final class InventoryTransferListener implements Listener {
         Snapshot before = new Snapshot(player, view, view.getCursor());
         int origin = source;
         boolean inventorySlot = playerSlot;
-        var action = event.getAction();
         var click = event.getClick();
         int raw = event.getRawSlot(), hotbar = event.getHotbarButton();
         pending.add(player.getUniqueId());
@@ -129,10 +129,42 @@ final class InventoryTransferListener implements Listener {
         return switch (action) {
             case PICKUP_ALL, PICKUP_SOME, PICKUP_HALF, PICKUP_ONE, MOVE_TO_OTHER_INVENTORY,
                     SWAP_WITH_CURSOR, HOTBAR_SWAP, CLONE_STACK,
-                    DROP_ALL_SLOT, DROP_ONE_SLOT, PICKUP_ALL_INTO_BUNDLE, PICKUP_SOME_INTO_BUNDLE,
-                    PICKUP_FROM_BUNDLE -> true;
+                    DROP_ALL_SLOT, DROP_ONE_SLOT -> true;
             default -> false;
         };
+    }
+
+    private static InventoryAction normalizeAction(InventoryAction action) {
+        return action.name().equals("HOTBAR_MOVE_AND_READD") ? InventoryAction.HOTBAR_SWAP : action;
+    }
+
+    private static BundleAction bundleAction(InventoryAction action, InventoryClickEvent event) {
+        return switch (action.name()) {
+            case "PLACE_FROM_BUNDLE" -> BundleAction.TAKE_FROM_CURSOR;
+            case "PICKUP_FROM_BUNDLE" -> BundleAction.TAKE_FROM_SLOT;
+            case "PLACE_ALL_INTO_BUNDLE", "PLACE_SOME_INTO_BUNDLE" -> BundleAction.INSERT_FROM_CURSOR;
+            case "PICKUP_ALL_INTO_BUNDLE", "PICKUP_SOME_INTO_BUNDLE" -> BundleAction.INSERT_FROM_SLOT;
+            default -> BUNDLE_ACTIONS ? BundleAction.NONE : legacyBundleAction(event);
+        };
+    }
+
+    static BundleAction legacyBundleAction(InventoryClickEvent event) {
+        if (event.getRawSlot() < 0 || event.getClick() != ClickType.RIGHT) return BundleAction.NONE;
+        ItemStack cursor = event.getCursor(), slot = event.getCurrentItem();
+        if (isBundle(cursor)) return empty(slot) ? BundleAction.TAKE_FROM_CURSOR : BundleAction.INSERT_FROM_SLOT;
+        if (isBundle(slot)) return empty(cursor) ? BundleAction.TAKE_FROM_SLOT : BundleAction.INSERT_FROM_CURSOR;
+        return BundleAction.NONE;
+    }
+
+    private static boolean isBundle(ItemStack item) {
+        return !empty(item) && (item.getType() == Material.BUNDLE || item.getType().name().endsWith("_BUNDLE"));
+    }
+
+    enum BundleAction {
+        NONE, TAKE_FROM_CURSOR, TAKE_FROM_SLOT, INSERT_FROM_CURSOR, INSERT_FROM_SLOT;
+
+        boolean slotSource() { return this == TAKE_FROM_SLOT || this == INSERT_FROM_SLOT; }
+        boolean extraction() { return this == TAKE_FROM_CURSOR || this == TAKE_FROM_SLOT; }
     }
 
     private void cleanIncoming(Player player, InventoryView view, int raw) {

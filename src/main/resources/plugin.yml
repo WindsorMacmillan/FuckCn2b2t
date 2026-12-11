@@ -4,7 +4,7 @@ prefix: FuckCn2b2t
 version: '${version}'
 
 main: com.windsor.fuckCn2b2t.FuckCn2b2t
-api-version: '26.3'
+api-version: '1.21'
 load: POSTWORLD
 
 authors: [ Windsor_Macmillan ]

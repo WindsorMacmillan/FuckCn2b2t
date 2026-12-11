@@ -11,7 +11,7 @@ import java.lang.reflect.Method;
 interface MenuOperations {
     void click(Player player, InventoryView view, int rawSlot, ClickType click, int hotbar) throws ReflectiveOperationException;
 
-    static MenuOperations lophine() throws ReflectiveOperationException { return new NativeMenu(); }
+    static MenuOperations create() throws ReflectiveOperationException { return new NativeMenu(); }
 
     final class NativeMenu implements MenuOperations {
         private final Method viewHandle, playerHandle, clicked;
@@ -21,9 +21,15 @@ interface MenuOperations {
         NativeMenu() throws ReflectiveOperationException {
             viewHandle = Class.forName("org.bukkit.craftbukkit.inventory.CraftInventoryView").getMethod("getHandle");
             playerHandle = Class.forName("org.bukkit.craftbukkit.entity.CraftPlayer").getMethod("getHandle");
-            inputType = (Class<? extends Enum>) Class.forName("net.minecraft.world.inventory.ContainerInput");
-            clicked = Class.forName("net.minecraft.world.inventory.AbstractContainerMenu").getMethod("clicked",
-                    int.class, int.class, inputType, Class.forName("net.minecraft.world.entity.player.Player"));
+            Class<?> menu = Class.forName("net.minecraft.world.inventory.AbstractContainerMenu");
+            Class<?> player = Class.forName("net.minecraft.world.entity.player.Player");
+            Method method;
+            try { method = menu.getMethod("clicked", int.class, int.class, Class.forName("net.minecraft.world.inventory.ContainerInput"), player); }
+            catch (ClassNotFoundException | NoSuchMethodException ignored) {
+                method = menu.getMethod("clicked", int.class, int.class, Class.forName("net.minecraft.world.inventory.ClickType"), player);
+            }
+            clicked = method;
+            inputType = (Class<? extends Enum>) clicked.getParameterTypes()[2];
         }
 
         @Override @SuppressWarnings("unchecked")

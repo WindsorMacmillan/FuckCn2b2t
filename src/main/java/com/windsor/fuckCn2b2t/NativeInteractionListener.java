@@ -25,7 +25,8 @@ final class NativeInteractionListener implements Listener {
     private final InterceptionAudit audit;
     private final Set<UUID> replaying = ConcurrentHashMap.newKeySet();
     private final Set<UUID> pending = ConcurrentHashMap.newKeySet();
-    private final Method entityHandle, playerHandle, interact, itemInHand, level, useBlock;
+    private final Set<UUID> legacyPendingAt = ConcurrentHashMap.newKeySet();
+    private final Method entityHandle, playerHandle, interact, legacyInteractAt, itemInHand, level, useBlock;
     private final Field gameMode;
     private final Class<? extends Enum> handClass, directionClass;
     private final Constructor<?> vec, blockPos, hit;
@@ -43,7 +44,12 @@ final class NativeInteractionListener implements Listener {
         directionClass = (Class<? extends Enum>) Class.forName("net.minecraft.core.Direction");
         entityHandle = Class.forName("org.bukkit.craftbukkit.entity.CraftEntity").getMethod("getHandle");
         playerHandle = Class.forName("org.bukkit.craftbukkit.entity.CraftPlayer").getMethod("getHandle");
-        interact = nmsPlayer.getMethod("interactOn", nmsEntity, handClass, vector);
+        Method interaction;
+        try { interaction = nmsPlayer.getMethod("interactOn", nmsEntity, handClass, vector); }
+        catch (NoSuchMethodException ignored) { interaction = nmsPlayer.getMethod("interactOn", nmsEntity, handClass); }
+        interact = interaction;
+        legacyInteractAt = interact.getParameterCount() == 3 ? null : nmsEntity.getMethod("interactAt",
+                Class.forName("net.minecraft.world.entity.player.Player"), vector, handClass);
         itemInHand = nmsPlayer.getMethod("getItemInHand", handClass);
         level = nmsPlayer.getMethod("level");
         gameMode = nmsPlayer.getField("gameMode");
@@ -55,9 +61,16 @@ final class NativeInteractionListener implements Listener {
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
-    public void entityAt(PlayerInteractAtEntityEvent event) { entityInteraction(event, event.getClickedPosition().clone()); }
+    public void entityAt(PlayerInteractAtEntityEvent event) {
+        entityInteraction(event, event.getClickedPosition().clone());
+    }
 
-    private void entityInteraction(PlayerInteractAtEntityEvent event, Vector position) {
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void entity(PlayerInteractEntityEvent event) {
+        if (!(event instanceof PlayerInteractAtEntityEvent)) entityInteraction(event, null);
+    }
+
+    private void entityInteraction(PlayerInteractEntityEvent event, Vector position) {
         Player player = event.getPlayer();
         Entity target = event.getRightClicked();
         if (target instanceof ItemFrame || target instanceof ArmorStand || target instanceof Player
@@ -69,7 +82,8 @@ final class NativeInteractionListener implements Listener {
         catch (IllegalArgumentException exception) { event.setCancelled(true); return; }
         if (!result.changed()) return;
         event.setCancelled(true);
-        if (!pending.add(player.getUniqueId())) return;
+        Set<UUID> queue = legacyInteractAt != null && position != null ? legacyPendingAt : pending;
+        if (!queue.add(player.getUniqueId())) return;
         EquipmentSlot hand = event.getHand();
         tasks.run(player, () -> {
             try {
@@ -83,11 +97,15 @@ final class NativeInteractionListener implements Listener {
                         || !target.isValid() || !player.getWorld().equals(target.getWorld())
                         || player.getLocation().distanceSquared(target.getLocation()) > 64
                         || !Objects.equals(original, copy(player.getInventory().getItem(hand)))) return;
-                execute(player, hand, original, result, () -> interact.invoke(playerHandle.invoke(player),
-                        entityHandle.invoke(target), hand(hand), vector(position)));
+                execute(player, hand, original, result, () -> {
+                    Object handle = playerHandle.invoke(player), targetHandle = entityHandle.invoke(target), nmsHand = hand(hand);
+                    if (legacyInteractAt == null) return interact.invoke(handle, targetHandle, nmsHand, position == null ? null : vector(position));
+                    return position == null ? interact.invoke(handle, targetHandle, nmsHand)
+                            : legacyInteractAt.invoke(targetHandle, handle, vector(position), nmsHand);
+                });
             } catch (ReflectiveOperationException | RuntimeException exception) { audit.record(player, "实体转移异常", exception.toString()); }
-            finally { pending.remove(player.getUniqueId()); }
-        }, () -> pending.remove(player.getUniqueId()));
+            finally { queue.remove(player.getUniqueId()); }
+        }, () -> queue.remove(player.getUniqueId()));
     }
 
     @EventHandler(priority = EventPriority.HIGHEST)
@@ -96,8 +114,11 @@ final class NativeInteractionListener implements Listener {
         if (replaying.contains(player.getUniqueId()) || event.getAction() != Action.RIGHT_CLICK_BLOCK || event.getHand() == null
                 || event.useInteractedBlock() == Event.Result.DENY || event.getClickedBlock() == null || player.isSneaking()) return;
         Material type = event.getClickedBlock().getType();
-        if (type != Material.JUKEBOX && type != Material.CAMPFIRE && type != Material.SOUL_CAMPFIRE) return;
+        boolean legacyLectern = !ServerCompatibility.LECTERN_INSERT_EVENT && type == Material.LECTERN;
+        if (!legacyLectern && type != Material.JUKEBOX && type != Material.CAMPFIRE && type != Material.SOUL_CAMPFIRE) return;
         ItemStack original = copy(player.getInventory().getItem(event.getHand()));
+        if (legacyLectern && (empty(original) || original.getType() != Material.WRITABLE_BOOK && original.getType() != Material.WRITTEN_BOOK
+                || ((org.bukkit.block.data.type.Lectern) event.getClickedBlock().getBlockData()).hasBook())) return;
         Result result;
         try { result = policy.outgoing(original); }
         catch (IllegalArgumentException exception) { event.setCancelled(true); return; }
@@ -148,6 +169,11 @@ final class NativeInteractionListener implements Listener {
     @SuppressWarnings("unchecked") private Object direction(String name) { return Enum.valueOf(directionClass, name); }
     private Object vector(Vector vector) throws ReflectiveOperationException { return vec.newInstance(vector.getX(), vector.getY(), vector.getZ()); }
     private interface Operation { Object run() throws ReflectiveOperationException; }
-    @EventHandler public void quit(PlayerQuitEvent event) { pending.remove(event.getPlayer().getUniqueId()); replaying.remove(event.getPlayer().getUniqueId()); }
-    void close() { pending.clear(); replaying.clear(); }
+    @EventHandler public void quit(PlayerQuitEvent event) {
+        UUID player = event.getPlayer().getUniqueId();
+        pending.remove(player);
+        legacyPendingAt.remove(player);
+        replaying.remove(player);
+    }
+    void close() { pending.clear(); legacyPendingAt.clear(); replaying.clear(); }
 }

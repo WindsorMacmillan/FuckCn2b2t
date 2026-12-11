@@ -40,7 +40,7 @@ public final class FuckCn2b2t extends JavaPlugin {
         interactionListener = new InteractionListener(violationManager, pluginConfig, itemPolicy, audit, itemText);
         itemTextViews = new ItemTextViews(this, entityTasks, itemText);
         MenuOperations menu = null;
-        try { menu = MenuOperations.lophine(); }
+        try { menu = MenuOperations.create(); }
         catch (ReflectiveOperationException | LinkageError exception) {
             getLogger().severe("服务端库存桥初始化失败，标记物品的容器转出将被拒绝: " + exception);
         }
@@ -54,12 +54,15 @@ public final class FuckCn2b2t extends JavaPlugin {
         getServer().getPluginManager().registerEvents(inventoryTransfers, this);
         getServer().getPluginManager().registerEvents(signs, this);
         getServer().getPluginManager().registerEvents(itemTextViews, this);
-        getServer().getPluginManager().registerEvents(new WorldTransferListener(itemPolicy, audit), this);
+        var worldTransfers = new WorldTransferListener(itemPolicy, audit);
+        getServer().getPluginManager().registerEvents(worldTransfers, this);
+        if (ServerCompatibility.LECTERN_INSERT_EVENT)
+            getServer().getPluginManager().registerEvents(new WorldTransferListener.LecternInsertion(worldTransfers), this);
         try {
             nativeInteractions = new NativeInteractionListener(itemPolicy, entityTasks, audit);
             getServer().getPluginManager().registerEvents(nativeInteractions, this);
         } catch (ReflectiveOperationException | LinkageError exception) {
-            throw new IllegalStateException("Lophine 26.3 原版交互桥初始化失败", exception);
+            throw new IllegalStateException("原版交互桥初始化失败，无法安全拦截物品交互", exception);
         }
         itemTextViews.start();
         // 热加载时在线玩家不会再次触发登录/槽位变化，必须在各自实体线程处理已有书本。

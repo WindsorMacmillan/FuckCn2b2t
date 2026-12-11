@@ -14,6 +14,7 @@ import com.github.retrooper.packetevents.util.Vector3i;
 import com.github.retrooper.packetevents.util.adventure.AdventureNBTSerializer;
 import com.github.retrooper.packetevents.wrapper.play.server.*;
 import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.serializer.gson.GsonComponentSerializer;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.Bukkit;
 import org.bukkit.block.Sign;
@@ -58,11 +59,12 @@ final class PacketPersonalSignService implements PersonalSignService, Listener {
         long chunk = chunk(pos.getX() >> 4, pos.getZ() >> 4);
         // 有界内存：每位编辑者最多缓存 256 块牌，逐出时恢复该牌的真实显示。
         if (session.size() >= 256 && session.find(pos) == null) session.evict();
-        NBTCompound real = signData(sign);
+        ClientVersion version = PacketEvents.getAPI().getServerManager().getVersion().toClientVersion();
+        NBTCompound real = signData(sign, version);
         Entry old = session.find(pos);
-        Map<Side, NBTList<NBTCompound>> faces = new EnumMap<>(Side.class);
+        Map<Side, NBTList<?>> faces = new EnumMap<>(Side.class);
         if (old != null) faces.putAll(old.faces);
-        faces.put(event.getSide(), lines(event.lines()));
+        faces.put(event.getSide(), lines(event.lines(), version));
         Entry entry = new Entry(pos, sign.getType().name().contains("HANGING") ? BlockEntityTypes.HANGING_SIGN : BlockEntityTypes.SIGN,
                 real, Map.copyOf(faces));
         session.chunks.computeIfAbsent(chunk, ignored -> new ConcurrentHashMap<>()).put(pos, entry);
@@ -94,7 +96,7 @@ final class PacketPersonalSignService implements PersonalSignService, Listener {
             packet.setNBT(overlay(entry.real, entry.faces));
             event.markForReEncode(true);
         } else if (type == PacketType.Play.Server.CHUNK_DATA) {
-            // 26.3 的 chunk 包首先是两个 int 坐标；未命中缓存只窥读 8 字节。
+            // 目标版本的 chunk 包首先是两个 int 坐标；未命中缓存只窥读 8 字节。
             Object buffer = event.getByteBuf();
             int index = ByteBufHelper.readerIndex(buffer);
             int x, z;
@@ -157,7 +159,7 @@ final class PacketPersonalSignService implements PersonalSignService, Listener {
                 fake ? overlay(entry.real, entry.faces) : entry.real.copy()));
     }
 
-    static NBTCompound overlay(NBTCompound real, Map<Side, NBTList<NBTCompound>> faces) {
+    static NBTCompound overlay(NBTCompound real, Map<Side, ? extends NBTList<?>> faces) {
         NBTCompound output = real.copy();
         faces.forEach((side, lines) -> {
             String key = side == Side.FRONT ? "front_text" : "back_text";
@@ -169,24 +171,30 @@ final class PacketPersonalSignService implements PersonalSignService, Listener {
         return output;
     }
 
-    private static NBTCompound signData(Sign sign) {
+    private static NBTCompound signData(Sign sign, ClientVersion version) {
         NBTCompound data = new NBTCompound();
-        data.setTag("front_text", sideData(sign.getSide(Side.FRONT)));
-        data.setTag("back_text", sideData(sign.getSide(Side.BACK)));
+        data.setTag("front_text", sideData(sign.getSide(Side.FRONT), version));
+        data.setTag("back_text", sideData(sign.getSide(Side.BACK), version));
         data.setTag("is_waxed", new NBTByte((byte) (sign.isWaxed() ? 1 : 0)));
         return data;
     }
-    private static NBTCompound sideData(SignSide side) {
+    private static NBTCompound sideData(SignSide side, ClientVersion version) {
         NBTCompound data = new NBTCompound();
-        data.setTag("messages", lines(side.lines()));
+        data.setTag("messages", lines(side.lines(), version));
         data.setTag("color", new NBTString(side.getColor().name().toLowerCase(Locale.ROOT)));
         data.setTag("has_glowing_text", new NBTByte((byte) (side.isGlowingText() ? 1 : 0)));
         return data;
     }
-    static NBTList<NBTCompound> lines(List<Component> lines) {
+    static NBTList<?> lines(List<Component> lines, ClientVersion version) {
+        if (version.isOlderThan(ClientVersion.V_1_21_5)) {
+            var output = NBTList.createStringList();
+            var serializer = GsonComponentSerializer.gson();
+            for (Component line : lines) output.addTag(new NBTString(serializer.serialize(line)));
+            return output;
+        }
         var output = NBTList.createCompoundList();
-        var serializer = new AdventureNBTSerializer(ClientVersion.V_26_3, false);
-        var context = PacketWrapper.createDummyWrapper(ClientVersion.V_26_3);
+        var serializer = new AdventureNBTSerializer(version, false);
+        var context = PacketWrapper.createDummyWrapper(version);
         for (Component line : lines) {
             NBT tag = serializer.serialize(line, context);
             if (tag instanceof NBTCompound compound) output.addTag(compound);
@@ -252,10 +260,10 @@ final class PacketPersonalSignService implements PersonalSignService, Listener {
     private static final class Entry {
         final Vector3i pos;
         final BlockEntityType type;
-        final Map<Side, NBTList<NBTCompound>> faces;
+        final Map<Side, NBTList<?>> faces;
         final long created = System.nanoTime();
         volatile NBTCompound real;
-        Entry(Vector3i pos, BlockEntityType type, NBTCompound real, Map<Side, NBTList<NBTCompound>> faces) {
+        Entry(Vector3i pos, BlockEntityType type, NBTCompound real, Map<Side, NBTList<?>> faces) {
             this.pos = pos; this.type = type; this.real = real; this.faces = faces;
         }
     }
