@@ -1,221 +1,178 @@
 package com.windsor.fuckCn2b2t;
 
-import net.kyori.adventure.text.Component;
-import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
-import org.bukkit.Bukkit;
-import org.bukkit.Material;
-import org.bukkit.entity.HumanEntity;
+import io.papermc.paper.event.player.PlayerInventorySlotChangeEvent;
 import org.bukkit.entity.Player;
-import org.bukkit.event.EventHandler;
-import org.bukkit.event.EventPriority;
-import org.bukkit.event.Listener;
-import org.bukkit.event.block.SignChangeEvent;
-import org.bukkit.event.inventory.InventoryClickEvent;
-import org.bukkit.event.inventory.InventoryCloseEvent;
-import org.bukkit.event.inventory.PrepareAnvilEvent;
-import org.bukkit.event.player.PlayerCommandPreprocessEvent;
-import org.bukkit.event.player.PlayerEditBookEvent;
-import org.bukkit.event.player.PlayerInteractEvent;
+import org.bukkit.event.*;
 import org.bukkit.event.block.Action;
-import org.bukkit.inventory.AnvilInventory;
-import org.bukkit.inventory.ItemStack;
+import org.bukkit.event.inventory.PrepareAnvilEvent;
+import org.bukkit.event.inventory.InventoryCreativeEvent;
+import org.bukkit.event.player.*;
+import org.bukkit.inventory.*;
 import org.bukkit.inventory.meta.BookMeta;
-import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.persistence.PersistentDataType;
 
-import java.util.*;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
+import static com.windsor.fuckCn2b2t.ControlledItemPolicy.*;
+
 public class InteractionListener implements Listener {
-
-    private final ViolationManager violationManager;
+    private final ViolationManager violations;
     private final PluginConfig config;
+    private final ControlledItemPolicy policy;
+    private final InterceptionAudit audit;
+    private final PrivateItemText text;
+    private final Map<UUID, BookOrigin> openedBooks = new ConcurrentHashMap<>();
 
-    // 记录铁砧界面中原始物品，用于还原 (Inventory -> 原始物品)
-    private final Map<AnvilInventory, ItemStack> originalItems = new HashMap<>();
-    private final Set<String> interceptedBookContents = ConcurrentHashMap.newKeySet();
-
-    public InteractionListener(ViolationManager violationManager, PluginConfig config) {
-        this.violationManager = violationManager;
-        this.config = config;
+    InteractionListener(ViolationManager violations, PluginConfig config, ControlledItemPolicy policy, InterceptionAudit audit) {
+        this(violations, config, policy, audit, new PrivateItemText());
     }
 
-    // --- 私聊命令拦截 ---
-    @EventHandler(priority = EventPriority.LOWEST)
+    InteractionListener(ViolationManager violations, PluginConfig config, ControlledItemPolicy policy, InterceptionAudit audit, PrivateItemText text) {
+        this.violations = violations; this.config = config; this.policy = policy; this.audit = audit; this.text = text;
+    }
+
+    public InteractionListener(ViolationManager violations, PluginConfig config) {
+        this(violations, config, new ControlledItemPolicy(config), new InterceptionAudit(config, null));
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
     public void onCommandPreprocess(PlayerCommandPreprocessEvent event) {
-        if (!config.isInterceptPrivateMessage()) return;
-        Player player = event.getPlayer();
-        if (!violationManager.isMuted(player)) return;
-
-        String command = event.getMessage().toLowerCase();
-        // 取命令名（去掉开头的 /）
-        String cmdName = command.contains(" ") ? command.substring(1, command.indexOf(' ')) : command.substring(1);
-        if (config.getPrivateMessageCommands().contains(cmdName)) {
-            event.setCancelled(true);
-            Bukkit.getLogger().info(String.format("[聊天管制-私聊拦截] 玩家 %s 在隐形禁言期间尝试私聊: %s",
-                    player.getName(), command));
-            notifyOps(String.format("玩家 %s 在隐形禁言期间尝试私聊: %s", player.getName(), command));
-        }
-    }
-
-    // --- 告示牌拦截 ---
-    @EventHandler(priority = EventPriority.HIGHEST)
-    public void onSignChange(SignChangeEvent event) {
-        if (!config.isInterceptSign()) return;
-        Player player = event.getPlayer();
-        if (!violationManager.isMuted(player)) return;
-
-        List<Component> components = event.lines();
-        StringBuilder content = new StringBuilder();
-        for (Component comp : components) {
-            String text = PlainTextComponentSerializer.plainText().serialize(comp);
-            if (!text.isEmpty()) {
-                content.append(text).append(" ");
-            }
-        }
-        String signText = content.toString().trim();
-
+        if (!config.isInterceptPrivateMessage() || !violations.isMuted(event.getPlayer().getUniqueId())) return;
+        String text = event.getMessage();
+        String command = text.substring(1).split("\\s+", 2)[0].toLowerCase(Locale.ROOT);
+        int namespace = command.indexOf(':');
+        if (namespace >= 0) command = command.substring(namespace + 1);
+        if (!config.getPrivateMessageCommands().contains(command)) return;
         event.setCancelled(true);
-        Bukkit.getLogger().info(String.format("[聊天管制-告示牌拦截] 玩家 %s 在隐形禁言期间尝试编辑告示牌，内容: %s",
-                player.getName(), signText));
-        notifyOps(String.format("玩家 %s 在隐形禁言期间尝试编辑告示牌，内容: %s", player.getName(), signText));
+        audit.record(event.getPlayer(), "私聊拦截", text);
     }
 
-    // --- 铁砧重命名：准备阶段（记录原始物品，允许预览） ---
     @EventHandler(priority = EventPriority.HIGHEST)
     public void onAnvilPrepare(PrepareAnvilEvent event) {
-        if (!config.isInterceptAnvil()) return;
-        HumanEntity human = event.getView().getPlayer();
-        if (!(human instanceof Player player)) return;
-        if (!violationManager.isMuted(player)) return;
-
-        AnvilInventory inventory = event.getInventory();
-        ItemStack inputItem = inventory.getItem(0);
-        if (inputItem == null || inputItem.getType() == Material.AIR) {
-            originalItems.remove(inventory);
-            return;
-        }
-
-        String newName = event.getView().getRenameText();
-        if (newName == null || newName.isEmpty()) {
-            originalItems.remove(inventory);
-            return;
-        }
-
-        if (!originalItems.containsKey(inventory)) {
-            originalItems.put(inventory, inputItem.clone());
-            Bukkit.getLogger().info(String.format("[聊天管制-铁砧尝试] 玩家 %s 在隐形禁言期间尝试将物品重命名为: %s",
-                    player.getName(), newName));
-            notifyOps(String.format("玩家 %s 在隐形禁言期间尝试将物品重命名为: %s", player.getName(), newName));
-        }
-    }
-
-    // --- 铁砧重命名：点击输出槽时还原物品名称 ---
-    @EventHandler(priority = EventPriority.HIGHEST)
-    public void onInventoryClick(InventoryClickEvent event) {
-        if (!config.isInterceptAnvil()) return;
-        if (!(event.getWhoClicked() instanceof Player player)) return;
-        if (!violationManager.isMuted(player)) return;
-        if (!(event.getClickedInventory() instanceof AnvilInventory inventory)) return;
-        if (event.getSlot() != 2) return;
-
-        ItemStack original = originalItems.remove(inventory);
-        if (original == null) return;
-
-        ItemStack current = event.getCurrentItem();
-        if (current == null || current.getType() == Material.AIR) return;
-
-        ItemStack modified = current.clone();
-        ItemMeta meta = modified.getItemMeta();
-        if (meta != null) {
-            String originalDisplayName = null;
-            ItemMeta originalMeta = original.getItemMeta();
-            if (originalMeta != null && originalMeta.hasDisplayName()) {
-                originalDisplayName = originalMeta.getDisplayName();
-            }
-            meta.setDisplayName(originalDisplayName);
-            modified.setItemMeta(meta);
-        }
-
-        event.setCurrentItem(modified);
-
-        Bukkit.getLogger().info(String.format("[聊天管制-铁砧还原] 玩家 %s 取走了重命名物品，已还原为原始名称。",
-                player.getName()));
-    }
-
-    // --- 清理记录：关闭铁砧界面时移除记录 ---
-    @EventHandler(priority = EventPriority.MONITOR)
-    public void onInventoryClose(InventoryCloseEvent event) {
-        if (!config.isInterceptAnvil()) return;
-        if (!(event.getPlayer() instanceof Player)) return;
-        if (!(event.getInventory() instanceof AnvilInventory inventory)) return;
-        originalItems.remove(inventory);
-    }
-
-    // ================== 书与笔拦截 ==================
-    @EventHandler(priority = EventPriority.HIGHEST)
-    public void onBookEdit(PlayerEditBookEvent event) {
-        if (!config.isInterceptBook()) return;
-        Player player = event.getPlayer();
-        if (!violationManager.isMuted(player)) return;
-
-        BookMeta newBookMeta = event.getNewBookMeta();
-        List<Component> pages = newBookMeta.pages();
-        StringBuilder content = new StringBuilder();
-        if (!pages.isEmpty()) {
-            for (int i = 0; i < pages.size(); i++) {
-                String text = PlainTextComponentSerializer.plainText().serialize(pages.get(i));
-                content.append("第").append(i + 1).append("页: ").append(text).append("\n");
-            }
+        if (!(event.getView().getPlayer() instanceof Player player)) return;
+        ItemStack result = event.getResult();
+        String rename = event.getView().getRenameText();
+        if (empty(result) || rename == null || rename.isBlank()) return;
+        var owner = player.getUniqueId();
+        boolean muted = config.isInterceptAnvil() && violations.isMuted(owner);
+        boolean privateName = result.getPersistentDataContainer().has(PrivateItemText.NAME_ID, PersistentDataType.STRING);
+        if (!muted && !privateName) return;
+        var meta = result.getItemMeta();
+        if (!meta.hasCustomName()) return;
+        result = result.clone();
+        if (muted || owner.toString().equals(meta.getPersistentDataContainer().get(NAME_OWNER, PersistentDataType.STRING))) {
+            policy.markName(meta, owner);
+            text.hideName(meta, owner);
         } else {
-            content.append("(空书)");
+            policy.forgetName(meta);
         }
-
-        Bukkit.getLogger().info(String.format("[聊天管制-书与笔拦截] 玩家 %s 在隐形禁言期间尝试编辑书与笔，内容:\n%s",
-                player.getName(), content));
-        notifyOps(String.format("玩家 %s 在隐形禁言期间尝试编辑书与笔，内容:\n%s", player.getName(), content));
-        String contentKey = bookContentKey(newBookMeta);
-        if (!contentKey.isEmpty()) {
-            interceptedBookContents.add(contentKey);
-        }
+        result.setItemMeta(meta);
+        event.setResult(result);
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
-    public void onBookOpen(PlayerInteractEvent event) {
-        if (!config.isInterceptBook()) return;
-        if (event.getAction() != Action.RIGHT_CLICK_AIR && event.getAction() != Action.RIGHT_CLICK_BLOCK) return;
-
-        Player player = event.getPlayer();
-        if (violationManager.isMuted(player)) return;
-
-        ItemStack book = event.getItem();
-        if (book == null || (book.getType() != Material.WRITABLE_BOOK && book.getType() != Material.WRITTEN_BOOK)) return;
-        ItemMeta meta = book.getItemMeta();
-        if (!(meta instanceof BookMeta bookMeta)) return;
-
-        String contentKey = bookContentKey(bookMeta);
-        if (!interceptedBookContents.contains(contentKey)) return;
-
-        bookMeta.pages(Collections.emptyList());
-        book.setItemMeta(bookMeta);
-        Bukkit.getLogger().info(String.format("[聊天管制-书与笔清空] 玩家 %s 打开了被拦截内容的书，书页已清空。", player.getName()));
-    }
-
-    private String bookContentKey(BookMeta bookMeta) {
-        StringBuilder key = new StringBuilder();
-        for (Component page : bookMeta.pages()) {
-            key.append(PlainTextComponentSerializer.plainText().serialize(page)).append('\u001e');
+    public void onBookEdit(PlayerEditBookEvent event) {
+        BookMeta previous = event.getPreviousBookMeta();
+        var owner = event.getPlayer().getUniqueId();
+        String id = PrivateItemText.id(previous, PrivateItemText.BOOK_ID);
+        boolean privateBook = id != null;
+        var origin = openedBooks.remove(owner);
+        if (!config.isInterceptBook() && !privateBook && origin == null) return;
+        if (origin != null && !Objects.equals(origin.id, id)) {
+            event.setCancelled(true);
+            return;
         }
-        return key.toString();
+        BookMeta submitted = event.getNewBookMeta();
+        policy.inheritBook(previous, submitted);
+        if (policy.foreignBook(submitted, owner)) {
+            if (privateBook) { event.setCancelled(true); return; }
+            blankBook(submitted);
+        } else if (privateBook || origin != null || violations.isMuted(owner)) {
+            policy.markBook(submitted, owner);
+            text.hideBook(submitted, owner, event.isSigning());
+        }
+        event.setNewBookMeta(submitted);
     }
 
-    // --- 辅助方法：通知在线OP ---
-    private void notifyOps(String message) {
-        if (!config.isNotifyOp()) return;
-        Component notification = Component.text("§f[§4聊天管制§f] " + message);
-        for (Player online : Bukkit.getOnlinePlayers()) {
-            if (online.isOp()) {
-                online.sendMessage(notification);
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onCreativeItem(InventoryCreativeEvent event) {
+        if (!(event.getWhoClicked() instanceof Player player) || empty(event.getCursor())) return;
+        ItemStack item = event.getCursor().clone();
+        var owner = player.getUniqueId();
+        if (violations.isMuted(owner)) {
+            var meta = item.getItemMeta();
+            if (config.isInterceptAnvil() && meta.hasCustomName() && PrivateItemText.id(meta, PrivateItemText.NAME_ID) == null) {
+                policy.markName(meta, owner);
+                text.hideName(meta, owner);
             }
+            if (config.isInterceptBook() && meta instanceof BookMeta book && PrivateItemText.id(meta, PrivateItemText.BOOK_ID) == null
+                    && !policy.foreignBook(book, owner)) {
+                policy.markBook(book, owner);
+                text.hideBook(book, owner, item.getType() == org.bukkit.Material.WRITTEN_BOOK);
+            }
+            item.setItemMeta(meta);
+        }
+        try {
+            var result = event.getRawSlot() < 0 ? policy.outgoing(item) : policy.received(item, player.getUniqueId());
+            event.setCursor(result.item());
+            if (result.changed()) audit.record(player, "创造模式物品清理", result.summary());
+        } catch (IllegalArgumentException exception) { event.setCancelled(true); }
+    }
+
+    // 右键空气的方块结果默认 DENY，不能以 ignoreCancelled 跳过允许使用的书本。
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onBookOpen(PlayerInteractEvent event) {
+        if (event.getAction() != Action.RIGHT_CLICK_AIR && event.getAction() != Action.RIGHT_CLICK_BLOCK) return;
+        if (event.useItemInHand() == Event.Result.DENY || event.getHand() == null) return;
+        Player player = event.getPlayer();
+        int slot = event.getHand() == EquipmentSlot.HAND ? player.getInventory().getHeldItemSlot() : 40;
+        if (clearSlot(player, slot, "打开清理")) player.updateInventory();
+        var held = player.getInventory().getItem(slot);
+        if (empty(held) || held.getType() != org.bukkit.Material.WRITABLE_BOOK) return;
+        UUID owner = player.getUniqueId();
+        String id = held.getPersistentDataContainer().get(PrivateItemText.BOOK_ID, PersistentDataType.STRING);
+        if (id != null || config.isInterceptBook() && violations.isMuted(owner)) {
+            openedBooks.put(owner, new BookOrigin(id));
+        } else openedBooks.remove(owner);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onBookSlotChange(PlayerInventorySlotChangeEvent event) {
+        if (clearSlot(event.getPlayer(), event.getSlot(), "接收清理")) event.getPlayer().updateInventory();
+    }
+
+    @EventHandler public void onBookReaderJoin(PlayerJoinEvent event) { clearPlayerBooks(event.getPlayer()); }
+    @EventHandler public void onBookReaderQuit(PlayerQuitEvent event) { openedBooks.remove(event.getPlayer().getUniqueId()); }
+
+    void clearPlayerBooks(Player player) {
+        boolean changed = false;
+        for (int slot = 0; slot < player.getInventory().getSize(); slot++) changed |= clearSlot(player, slot, "背包检查");
+        if (changed) player.updateInventory();
+    }
+
+    private boolean clearSlot(Player player, int slot, String action) {
+        if (slot < 0 || slot >= player.getInventory().getSize()) return false;
+        try {
+            var result = policy.received(player.getInventory().getItem(slot), player.getUniqueId());
+            if (!result.changed()) return false;
+            player.getInventory().setItem(slot, result.item());
+            // 外层可能是收纳袋/潜影盒等；标明来源，避免把其中的书本误认为背包顶层物品。
+            audit.record(player, action, "槽位=" + slot + " 物品=" + result.item().getType() + " " + result.summary());
+            return true;
+        } catch (IllegalArgumentException exception) {
+            // 超限物品不能被展开或传递，转移监听器会拒绝；这里不删除玩家物品。
+            return false;
         }
     }
+
+    public void shutdown() {
+        openedBooks.clear();
+        text.close();
+    }
+
+    private record BookOrigin(String id) {}
 }

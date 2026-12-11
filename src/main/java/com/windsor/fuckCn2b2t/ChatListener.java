@@ -387,7 +387,8 @@ public class ChatListener implements Listener {
         if (l11I == null || l11I.isEmpty()) return false;
 
         String IlII = IIl1(I11.matcher(l11I).replaceAll(""), III1);
-        if (Ill.matcher(IlII).find()) {
+        IlII = I11.matcher(IlII).replaceAll("");
+        if (Ill.matcher(IlII).find() && IIIl(IlII)) {
             return true;
         }
         if (lIlI.matcher(IlII).find()) {
@@ -403,6 +404,25 @@ public class ChatListener implements Listener {
         return Il1l(IlII);
     }
 
+    private static boolean IIIl(String lI1I) {
+        Matcher lI11 = Ill.matcher(lI1I);
+        boolean Ill1 = false;
+        while (lI11.find()) {
+            String[] I1I1 = lI11.group().split("\\.");
+            int I1I = Integer.parseInt(I1I1[0]);
+            int I11 = Integer.parseInt(I1I1[1]);
+            if (I1I == 10 || I1I == 127
+                    || (I1I == 172 && I11 >= 16 && I11 <= 31)
+                    || (I1I == 192 && I11 == 168)
+                    || (I1I == 169 && I11 == 254)
+                    || (I1I == 100 && I11 >= 64 && I11 <= 127)) {
+                continue;
+            }
+            Ill1 = true;
+        }
+        return Ill1;
+    }
+
     private boolean I1ll(String lI1I, int lI11, boolean III1) {
         I1lI l1II = lllI;
         if (l1II == null || !config.isLinkStrictTldEnabled()) {
@@ -414,15 +434,33 @@ public class ChatListener implements Listener {
             String[] I1I1 = l1l1.split("\\.+", -1);
             for (int l11I = I1I1.length - 1; l11I >= 1; l11I--) {
                 String llIl = I1I1[l11I];
-                if (llIl.isEmpty() || !l1II.II1I(llIl)) continue;
-                if (!III1 && II11.contains(llIl)) continue;
+                if (llIl.isEmpty()) continue;
+                String I11l;
+                if (l1II.II1I(llIl)) {
+                    I11l = llIl;
+                } else {
+                    String l1I1 = llIl.toLowerCase(java.util.Locale.ROOT);
+                    I11l = l1II.II1I(l1I1) ? l1I1 : I111(l1II, llIl);
+                }
+                if (I11l == null) continue;
+                if (!III1 && II11.contains(I11l)) continue;
                 String lIll = I1I1[l11I - 1];
                 if (lIll.isEmpty() || lIll.length() < lI11) continue;
-                if (lIll.length() + 1 + llIl.length() < 5) continue;
+                if (lIll.length() + 1 + I11l.length() < 5) continue;
                 return true;
             }
         }
         return false;
+    }
+
+    private static String I111(I1lI l1II, String llIl) {
+        for (int l11I = 2; l11I < llIl.length(); l11I++) {
+            if (Character.isUpperCase(llIl.charAt(l11I))) {
+                String l1l1 = llIl.substring(0, l11I).toLowerCase(java.util.Locale.ROOT);
+                return l1II.II1I(l1l1) ? l1l1 : null;
+            }
+        }
+        return null;
     }
 
     private boolean Il1l(String l1II) {

@@ -2,6 +2,7 @@ package com.windsor.fuckCn2b2t;
 
 import org.bukkit.plugin.java.JavaPlugin;
 
+
 public final class FuckCn2b2t extends JavaPlugin {
 
     private SchedulerAdapter scheduler;
@@ -11,11 +12,17 @@ public final class FuckCn2b2t extends JavaPlugin {
     private ViolationManager violationManager;
     private ChatListener chatListener;
     private InteractionListener interactionListener;
+    private EntityTaskScope entityTasks;
+    private InventoryTransferListener inventoryTransfers;
+    private SignInterceptionListener signs;
+    private NativeInteractionListener nativeInteractions;
+    private ItemTextViews itemTextViews;
 
     @Override
     public void onEnable() {
         // 必须在其他初始化之前创建调度器适配器
         scheduler = new SchedulerAdapter(this);
+        entityTasks = new EntityTaskScope(this);
 
         // 加载配置
         saveDefaultConfig();
@@ -27,12 +34,41 @@ public final class FuckCn2b2t extends JavaPlugin {
         newPlayerManager = new NewPlayerManager(this, pluginConfig);
         violationManager = new ViolationManager(this, pluginConfig);
         chatListener = new ChatListener(newPlayerManager, violationManager, pluginConfig);
-        interactionListener = new InteractionListener(violationManager, pluginConfig);
+        ControlledItemPolicy itemPolicy = new ControlledItemPolicy(pluginConfig);
+        InterceptionAudit audit = new InterceptionAudit(pluginConfig, entityTasks);
+        var itemText = new PrivateItemText();
+        interactionListener = new InteractionListener(violationManager, pluginConfig, itemPolicy, audit, itemText);
+        itemTextViews = new ItemTextViews(this, entityTasks, itemText);
+        MenuOperations menu = null;
+        try { menu = MenuOperations.lophine(); }
+        catch (ReflectiveOperationException | LinkageError exception) {
+            getLogger().severe("服务端库存桥初始化失败，标记物品的容器转出将被拒绝: " + exception);
+        }
+        inventoryTransfers = new InventoryTransferListener(itemPolicy, audit, entityTasks, menu);
+        signs = new SignInterceptionListener(this, violationManager, pluginConfig, audit);
 
         // 注册事件和命令
         getServer().getPluginManager().registerEvents(new PlayerListener(newPlayerManager, pluginConfig), this);
         getServer().getPluginManager().registerEvents(chatListener, this);
         getServer().getPluginManager().registerEvents(interactionListener, this);
+        getServer().getPluginManager().registerEvents(inventoryTransfers, this);
+        getServer().getPluginManager().registerEvents(signs, this);
+        getServer().getPluginManager().registerEvents(itemTextViews, this);
+        getServer().getPluginManager().registerEvents(new WorldTransferListener(itemPolicy, audit), this);
+        try {
+            nativeInteractions = new NativeInteractionListener(itemPolicy, entityTasks, audit);
+            getServer().getPluginManager().registerEvents(nativeInteractions, this);
+        } catch (ReflectiveOperationException | LinkageError exception) {
+            throw new IllegalStateException("Lophine 26.3 原版交互桥初始化失败", exception);
+        }
+        itemTextViews.start();
+        // 热加载时在线玩家不会再次触发登录/槽位变化，必须在各自实体线程处理已有书本。
+        for (var player : getServer().getOnlinePlayers()) {
+            entityTasks.run(player, () -> {
+                interactionListener.clearPlayerBooks(player);
+                player.updateInventory();
+            });
+        }
 
         getCommand("fkcn2b2t").setExecutor(new Fkcn2b2tCommand(this, violationManager, newPlayerManager));
         getCommand("shadowban").setExecutor(new ShadowBanCommand(violationManager));
@@ -59,6 +95,13 @@ public final class FuckCn2b2t extends JavaPlugin {
 
     @Override
     public void onDisable() {
+        if (itemTextViews != null) itemTextViews.close();
+        if (signs != null) signs.close();
+        if (entityTasks != null) entityTasks.close();
+        if (inventoryTransfers != null) inventoryTransfers.close();
+        if (nativeInteractions != null) nativeInteractions.close();
+        getServer().getGlobalRegionScheduler().cancelTasks(this);
+        getServer().getAsyncScheduler().cancelTasks(this);
         if (reminderTask != null) {
             reminderTask.cancel();
         }
@@ -67,6 +110,9 @@ public final class FuckCn2b2t extends JavaPlugin {
         }
         if (chatListener != null) {
             chatListener.shutdown();
+        }
+        if (interactionListener != null) {
+            interactionListener.shutdown();
         }
         getLogger().info("FuckCn2b2t 插件已卸载");
     }
@@ -102,4 +148,6 @@ public final class FuckCn2b2t extends JavaPlugin {
     public ViolationManager getViolationManager() {
         return violationManager;
     }
+
+    EntityTaskScope getEntityTasks() { return entityTasks; }
 }

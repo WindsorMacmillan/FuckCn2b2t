@@ -71,6 +71,7 @@ public class PluginConfig {
 
     private int banPoints;
     private String banMessage;
+    private volatile ExecuteCommand executeCommand;
 
     private boolean interceptPrivateMessage;
     private java.util.List<String> privateMessageCommands;
@@ -183,6 +184,7 @@ public class PluginConfig {
         banPoints = ban.getInt("points", 61);
         banMessage = ban.getString("message",
                 "&c严管期内聊天严重违规，详情请联系腐竹");
+        executeCommand = penaltiesEnabled ? readExecuteCommand(penalties) : null;
 
         ConfigurationSection intercept = getSection(penalties, "intercept");
         interceptPrivateMessage = intercept.getBoolean("private-message", true);
@@ -240,6 +242,16 @@ public class PluginConfig {
                 "&f[&4聊天&f] &c新玩家有一段时间的严管聊天行为，" +
                         "&4期间不允许频繁发送消息、发送长消息、发送链接。" +
                         "&d正常游玩即可结束聊天严管。");
+    }
+
+    private static ExecuteCommand readExecuteCommand(ConfigurationSection penalties) {
+        if (!(penalties.get("execute-command", null) instanceof ConfigurationSection section)
+                || !(section.get("points", null) instanceof Integer points) || points <= 0
+                || !(section.get("command", null) instanceof String command)
+                || command.indexOf('\n') >= 0 || command.indexOf('\r') >= 0) return null;
+        String template = command.strip();
+        if (template.startsWith("/")) template = template.substring(1).stripLeading();
+        return template.isEmpty() ? null : new ExecuteCommand(points, template);
     }
 
     // -------- 便捷取 ConfigurationSection（避免 NPE） --------
@@ -399,6 +411,12 @@ public class PluginConfig {
     public String getBanMessage() {
         return banMessage;
     }
+
+    ExecuteCommand getExecuteCommand() {
+        return executeCommand;
+    }
+
+    record ExecuteCommand(int points, String template) {}
 
     public boolean isInterceptPrivateMessage() {
         return interceptPrivateMessage;

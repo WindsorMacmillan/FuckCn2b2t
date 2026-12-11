@@ -77,7 +77,7 @@ public class NewPlayerManager {
      */
     public void checkAndRemindNewPlayers() {
         for (Player player : plugin.getServer().getOnlinePlayers()) {
-            checkAndRemindPlayer(player);
+            plugin.getEntityTasks().run(player, () -> checkAndRemindPlayer(player));
         }
     }
 

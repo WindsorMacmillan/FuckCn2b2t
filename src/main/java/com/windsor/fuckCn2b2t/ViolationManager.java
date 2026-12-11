@@ -2,12 +2,15 @@ package com.windsor.fuckCn2b2t;
 
 import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
+import org.bukkit.command.CommandException;
 import org.bukkit.entity.Player;
+import org.bukkit.plugin.IllegalPluginAccessException;
 
 import java.io.File;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.logging.Level;
 
 public class ViolationManager {
 
@@ -57,7 +60,7 @@ public class ViolationManager {
         plugin.getLogger().info("已加载 " + muteEndTime.size() + " 个玩家的禁言数据");
     }
 
-    public void savePoints() {
+    public synchronized void savePoints() {
         for (Map.Entry<UUID, Integer> entry : violationPoints.entrySet()) {
             dataConfig.set(entry.getKey().toString(), entry.getValue());
         }
@@ -74,6 +77,12 @@ public class ViolationManager {
         }
     }
 
+    /** 启动时载入、处罚时更新；事件和网络线程只需一次内存查询，无文件 IO。 */
+    public boolean isMuted(UUID uuid) {
+        Long end = muteEndTime.get(uuid);
+        return end != null && end > System.currentTimeMillis();
+    }
+
     public boolean isMuted(Player player) {
         UUID uuid = player.getUniqueId();
         Long end = muteEndTime.get(uuid);
@@ -81,19 +90,19 @@ public class ViolationManager {
         if (end > System.currentTimeMillis()) {
             return true;
         } else {
-            muteEndTime.remove(uuid);
-            savePoints();
-            checkPointsOnMuteEnd(player);
+            if (muteEndTime.remove(uuid, end)) {
+                plugin.getEntityTasks().run(player, () -> checkPointsOnMuteEnd(player));
+            }
             return false;
         }
     }
 
     private void checkPointsOnMuteEnd(Player player) {
+        if (isMuted(player.getUniqueId())) return;
         int points = getPoints(player);
         if (points >= config.getBanPoints()) {
             String reason = config.getBanMessage().replace('&', '§');
-            Bukkit.getBanList(org.bukkit.BanList.Type.NAME).addBan(player.getName(), reason, null, null);
-            player.kick(Component.text(reason));
+            player.ban(reason, (java.time.Duration) null, null, true);
         } else if (points >= config.getKickPoints()) {
             String reason = config.getKickMessage().replace('&', '§');
             player.kick(Component.text(reason));
@@ -102,9 +111,9 @@ public class ViolationManager {
 
     public void addMuteTime(Player player, long minutes) {
         UUID uuid = player.getUniqueId();
-        long currentEnd = muteEndTime.getOrDefault(uuid, System.currentTimeMillis());
-        long newEnd = currentEnd + minutes * 60 * 1000;
-        muteEndTime.put(uuid, newEnd);
+        long duration = Math.multiplyExact(minutes, 60_000L);
+        long now = System.currentTimeMillis();
+        long newEnd = muteEndTime.compute(uuid, (id, end) -> Math.addExact(Math.max(now, end == null ? now : end), duration));
         Bukkit.getLogger().info("玩家 " + player.getName() + " 隐形禁言时间增加 " + minutes + " 分钟，结束时间: " + newEnd);
         savePoints();
     }
@@ -122,9 +131,7 @@ public class ViolationManager {
      */
     public void addViolation(Player player, String violationReason, String messageContent) {
         UUID uuid = player.getUniqueId();
-        int oldPoints = violationPoints.getOrDefault(uuid, 0);
-        int newPoints = oldPoints + 1;
-        violationPoints.put(uuid, newPoints);
+        int newPoints = violationPoints.merge(uuid, 1, Integer::sum);
 
         savePoints();
 
@@ -138,9 +145,7 @@ public class ViolationManager {
                     .append(Component.text(player.getName()))
                     .append(Component.text(" 尝试" + violationReason + "（违规次数" + newPoints + "），被隐形拦截：" + messageContent));
             for (Player online : Bukkit.getOnlinePlayers()) {
-                if (online.isOp()) {
-                    online.sendMessage(notification);
-                }
+                plugin.getEntityTasks().run(online, () -> { if (online.isOp()) online.sendMessage(notification); });
             }
         }
 
@@ -151,27 +156,52 @@ public class ViolationManager {
         }
 
         // 警告消息（达到 points-multiple 倍数时发送）
-        if (newPoints % config.getWarningPointsMultiple() == 0) {
+        if (config.getWarningPointsMultiple() > 0 && newPoints % config.getWarningPointsMultiple() == 0) {
             String warnMsg = config.getWarningMessage().replace('&', '§');
-            player.sendMessage(Component.text(warnMsg));
+            plugin.getEntityTasks().run(player, () -> player.sendMessage(Component.text(warnMsg)));
         }
 
-        // 踢出/封禁检查
-        int finalNewPoints = newPoints;
-        plugin.getScheduler().runGlobal(() -> {
-            if (finalNewPoints >= config.getBanPoints()) {
+        var executeCommand = config.getExecuteCommand();
+        if (executeCommand == null || newPoints != executeCommand.points()) {
+            scheduleDisconnectPenalty(player, uuid, newPoints);
+            return;
+        }
+
+        String playerName = player.getName();
+        try {
+            plugin.getScheduler().runGlobal(() -> {
+                if (!plugin.isEnabled()) return;
+                try {
+                    if (executeCommand.equals(config.getExecuteCommand())) {
+                        String command = executeCommand.template().replace("{player}", playerName);
+                        if (!Bukkit.dispatchCommand(Bukkit.getConsoleSender(), command)) {
+                            plugin.getLogger().warning("玩家 " + playerName + " 的自定义违规命令无法识别");
+                        }
+                    }
+                } catch (CommandException exception) {
+                    plugin.getLogger().log(Level.WARNING, "玩家 " + playerName + " 的自定义违规命令执行失败", exception);
+                } finally {
+                    scheduleDisconnectPenalty(player, uuid, newPoints);
+                }
+            });
+        } catch (IllegalPluginAccessException exception) {
+            if (plugin.isEnabled()) throw exception;
+        }
+    }
+
+    private void scheduleDisconnectPenalty(Player player, UUID uuid, int points) {
+        plugin.getEntityTasks().run(player, () -> {
+            if (points >= config.getBanPoints()) {
                 String reason = config.getBanMessage().replace('&', '§');
-                Bukkit.getBanList(org.bukkit.BanList.Type.NAME).addBan(player.getName(), reason, null, null);
-                player.kick(Component.text(reason));
+                player.ban(reason, (java.time.Duration) null, null, true);
                 muteEndTime.remove(uuid);
-            } else if (finalNewPoints >= config.getKickPoints()) {
+            } else if (points >= config.getKickPoints()) {
                 String reason = config.getKickMessage().replace('&', '§');
                 player.kick(Component.text(reason));
                 muteEndTime.remove(uuid);
             }
             savePoints();
         });
-
     }
 
     public int getPoints(Player player) {
